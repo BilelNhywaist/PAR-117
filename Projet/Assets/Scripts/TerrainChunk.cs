@@ -1,30 +1,38 @@
-using UnityEngine;
 using System.Collections.Generic;
+using Unity.Collections;
+using Unity.Jobs;
+using Unity.Mathematics;
+using UnityEngine;
 
 public class TerrainChunk
 {
     public GameObject meshObj;
-    Mesh mesh;
-    MeshFilter meshFilter;
-    MeshRenderer meshRenderer;
-    MeshCollider meshCollider;
+    private Mesh mesh;
+    private MeshFilter meshFilter;
+    private MeshRenderer meshRenderer;
+    private MeshCollider meshCollider;
 
     // Paramètres Quadtree
-    TerrainChunk[] children;
-    bool hasChildren;
-    int lodLevel;
-    Vector2 offset;
-    float extent;
+    private TerrainChunk[] children;
+    private bool hasChildren;
+    private int lodLevel;
+    private Vector2 offset;
+    private float extent;
 
     // Paramètres Planète
-    Vector3 localUp, axisA, axisB;
-    Planet planet;
-    Vector3 centerPointOnPlanet;
+    private Vector3 localUp, axisA, axisB;
+    private Planet planet;
+    private Vector3 centerPointOnPlanet;
 
-    // Caches statiques pour éviter les allocations (Garbage Collector)
-    private static Dictionary<int, Vector3[]> verticesCache = new Dictionary<int, Vector3[]>();
-    private static Dictionary<int, int[]> trianglesCache = new Dictionary<int, int[]>();
-    private static Dictionary<int, Color[]> colorsCache = new Dictionary<int, Color[]>();
+    // État du Job parallèle du chunk
+    private JobHandle _vertexJobHandle;
+    private NativeArray<float3> _jobVertices;
+    private NativeArray<float> _jobElevations;
+    private int _jobResolution;
+    private bool _hasPendingJob;
+
+    // Cache des triangles par résolution
+    private static readonly Dictionary<int, int[]> TrianglesCache = new Dictionary<int, int[]>();
 
     public TerrainChunk(int lodLevel, Vector2 offset, float extent, Vector3 localUp, Planet planet, Transform parent)
     {
@@ -55,14 +63,19 @@ public class TerrainChunk
         meshFilter.sharedMesh = mesh;
 
         Vector2 centerPercent = offset + new Vector2(0.5f, 0.5f) * extent;
-        Vector3 pointOnCube = localUp + (centerPercent.x - 0.5f) * 2 * axisA + (centerPercent.y - 0.5f) * 2 * axisB;
+        Vector3 pointOnCube = localUp + (centerPercent.x - 0.5f) * 2f * axisA + (centerPercent.y - 0.5f) * 2f * axisB;
         centerPointOnPlanet = pointOnCube.normalized * planet.radius;
 
-        ConstructMesh();
+        StartConstructMeshJob();
     }
 
     public void UpdateChunk(Vector3 viewerPosition)
     {
+        if (_hasPendingJob && _vertexJobHandle.IsCompleted)
+        {
+            ApplyCompletedMesh();
+        }
+
         float distanceToViewer = Vector3.Distance(centerPointOnPlanet, viewerPosition);
         float lodThreshold = planet.radius * extent * planet.lodDistanceMultiplier;
 
@@ -80,7 +93,6 @@ public class TerrainChunk
                     if (child != null) child.UpdateChunk(viewerPosition);
                 }
             }
-            // NOTE : La désactivation du parent a été retirée pour forcer l'affichage
         }
         else
         {
@@ -91,7 +103,15 @@ public class TerrainChunk
         }
     }
 
-    void Subdivide()
+    public void CompleteImmediately()
+    {
+        if (_hasPendingJob)
+        {
+            ApplyCompletedMesh();
+        }
+    }
+
+    private void Subdivide()
     {
         children = new TerrainChunk[4];
         float halfExtent = extent * 0.5f;
@@ -104,85 +124,164 @@ public class TerrainChunk
         hasChildren = true;
     }
 
-    void Merge()
+    public void Merge()
     {
-        if (!hasChildren) return;
-
-        for (int i = 0; i < 4; i++)
+        if (hasChildren && children != null)
         {
-            if (children[i] != null)
+            for (int i = 0; i < 4; i++)
             {
-                children[i].Merge();
-                if (children[i].meshObj != null)
+                if (children[i] != null)
                 {
-                    Object.DestroyImmediate(children[i].meshObj);
+                    children[i].Merge();
+                    children[i].DisposeChunk();
+                    if (children[i].meshObj != null)
+                    {
+                        if (Application.isPlaying) Object.Destroy(children[i].meshObj);
+                        else Object.DestroyImmediate(children[i].meshObj);
+                    }
+                    children[i] = null;
                 }
-                children[i] = null;
             }
+            children = null;
+            hasChildren = false;
         }
-        children = null;
-        hasChildren = false;
     }
 
-    void ConstructMesh()
+    public void DisposeChunk()
     {
+        if (hasChildren && children != null)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                if (children[i] != null)
+                {
+                    children[i].DisposeChunk();
+                }
+            }
+        }
+
+        if (_hasPendingJob)
+        {
+            _vertexJobHandle.Complete();
+            _hasPendingJob = false;
+        }
+
+        if (_jobVertices.IsCreated) _jobVertices.Dispose();
+        if (_jobElevations.IsCreated) _jobElevations.Dispose();
+    }
+
+    private void StartConstructMeshJob()
+    {
+        DisposeChunk();
+        planet.EnsurePermutationTable();
+
         int res = planet.resolution;
         int vertexCount = res * res;
+
+        _jobResolution = res;
+        _jobVertices = new NativeArray<float3>(vertexCount, Allocator.TempJob);
+        _jobElevations = new NativeArray<float>(vertexCount, Allocator.TempJob);
+
+        NoiseSettings settings = planet.noiseFilter != null
+            ? planet.noiseFilter.ToSettings()
+            : new NoiseSettings
+            {
+                strength = planet.noiseStrength,
+                baseRoughness = planet.baseRoughness,
+                roughness = 2f,
+                persistence = 0.5f,
+                center = float3.zero,
+                minValue = 0f,
+                numLayers = planet.octaves
+            };
+
+        var job = new BuildChunkVerticesJob
+        {
+            permutationTable = planet.PermutationTable,
+            noiseSettings = settings,
+            resolution = res,
+            radius = planet.radius,
+            extent = extent,
+            offset = new float2(offset.x, offset.y),
+            localUp = new float3(localUp.x, localUp.y, localUp.z),
+            axisA = new float3(axisA.x, axisA.y, axisA.z),
+            axisB = new float3(axisB.x, axisB.y, axisB.z),
+            vertices = _jobVertices,
+            elevations = _jobElevations
+        };
+
+        _vertexJobHandle = job.Schedule(vertexCount, 64);
+        _hasPendingJob = true;
+
+        planet.RegisterJob(_vertexJobHandle);
+    }
+
+    private void ApplyCompletedMesh()
+    {
+        if (!_hasPendingJob) return;
+
+        _vertexJobHandle.Complete();
+        _hasPendingJob = false;
+
+        int res = _jobResolution;
+        int vertexCount = res * res;
+
+        Vector3[] managedVertices = new Vector3[vertexCount];
+        Color[] managedColors = new Color[vertexCount];
+
+        for (int i = 0; i < vertexCount; i++)
+        {
+            float3 v = _jobVertices[i];
+            managedVertices[i] = new Vector3(v.x, v.y, v.z);
+
+            if (planet.colorGradient != null)
+            {
+                float colorPercent = Mathf.InverseLerp(0f, planet.noiseStrength, _jobElevations[i]);
+                managedColors[i] = planet.colorGradient.Evaluate(colorPercent);
+            }
+            else
+            {
+                managedColors[i] = new Color(0.3f, 0.6f, 0.3f);
+            }
+        }
+
+        if (_jobVertices.IsCreated) _jobVertices.Dispose();
+        if (_jobElevations.IsCreated) _jobElevations.Dispose();
+
+        int[] triangles = GetOrCreateTriangles(res);
+
+        mesh.Clear();
+        mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
+        mesh.vertices = managedVertices;
+        mesh.triangles = triangles;
+        mesh.colors = managedColors;
+        mesh.RecalculateNormals();
+
+        if (meshCollider != null)
+        {
+            meshCollider.sharedMesh = null;
+            meshCollider.sharedMesh = mesh;
+        }
+    }
+
+    private static int[] GetOrCreateTriangles(int res)
+    {
         int triangleCount = (res - 1) * (res - 1) * 6;
-
-        if (!verticesCache.TryGetValue(res, out Vector3[] vertices) || vertices.Length < vertexCount)
+        if (TrianglesCache.TryGetValue(res, out int[] cached) && cached.Length == triangleCount)
         {
-            vertices = new Vector3[vertexCount];
-            verticesCache[res] = vertices;
+            return cached;
         }
 
-        if (!colorsCache.TryGetValue(res, out Color[] colors) || colors.Length < vertexCount)
-        {
-            colors = new Color[vertexCount];
-            colorsCache[res] = colors;
-        }
-
-        if (!trianglesCache.TryGetValue(res, out int[] triangles) || triangles.Length < triangleCount)
-        {
-            triangles = new int[triangleCount];
-            trianglesCache[res] = triangles;
-        }
-
+        int[] triangles = new int[triangleCount];
         int triIndex = 0;
 
         for (int y = 0; y < res; y++)
         {
             for (int x = 0; x < res; x++)
             {
-                int i = x + y * res;
-
-                Vector2 chunkPercent = offset + (new Vector2(x, y) / (res - 1)) * extent;
-                Vector3 pointOnUnitCube = localUp + (chunkPercent.x - 0.5f) * 2 * axisA + (chunkPercent.y - 0.5f) * 2 * axisB;
-
-                float x2 = pointOnUnitCube.x * pointOnUnitCube.x;
-                float y2 = pointOnUnitCube.y * pointOnUnitCube.y;
-                float z2 = pointOnUnitCube.z * pointOnUnitCube.z;
-
-                Vector3 pointOnUnitSphere;
-                pointOnUnitSphere.x = pointOnUnitCube.x * Mathf.Sqrt(1f - y2 / 2f - z2 / 2f + (y2 * z2) / 3f);
-                pointOnUnitSphere.y = pointOnUnitCube.y * Mathf.Sqrt(1f - x2 / 2f - z2 / 2f + (x2 * z2) / 3f);
-                pointOnUnitSphere.z = pointOnUnitCube.z * Mathf.Sqrt(1f - x2 / 2f - y2 / 2f + (x2 * y2) / 3f);
-
-                float elevation = planet.noiseFilter.Evaluate(pointOnUnitSphere);
-                vertices[i] = pointOnUnitSphere * (planet.radius + elevation);
-
-                if (planet.colorGradient != null)
-                {
-                    float colorPercent = Mathf.InverseLerp(0, planet.noiseStrength, elevation);
-                    colors[i] = planet.colorGradient.Evaluate(colorPercent);
-                }
-                else
-                {
-                    colors[i] = new Color(0.3f, 0.6f, 0.3f);
-                }
-
                 if (x != res - 1 && y != res - 1)
                 {
+                    int i = x + y * res;
                     triangles[triIndex] = i;
                     triangles[triIndex + 1] = i + res + 1;
                     triangles[triIndex + 2] = i + res;
@@ -194,17 +293,7 @@ public class TerrainChunk
             }
         }
 
-        mesh.Clear();
-        mesh.indexFormat = UnityEngine.Rendering.IndexFormat.UInt32;
-        mesh.vertices = vertices;
-        mesh.triangles = triangles;
-        mesh.colors = colors;
-        mesh.RecalculateNormals();
-
-        if (meshCollider != null)
-        {
-            meshCollider.sharedMesh = null;
-            meshCollider.sharedMesh = mesh;
-        }
+        TrianglesCache[res] = triangles;
+        return triangles;
     }
 }

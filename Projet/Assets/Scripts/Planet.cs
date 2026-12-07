@@ -1,3 +1,5 @@
+using Unity.Collections;
+using Unity.Jobs;
 using UnityEngine;
 
 public class Planet : MonoBehaviour
@@ -28,10 +30,15 @@ public class Planet : MonoBehaviour
     public int resolution = 32;
 
     public NoiseFilter noiseFilter;
-    TerrainChunk[] rootChunks;
+    public NativeArray<int> PermutationTable { get; private set; }
+
+    private TerrainChunk[] rootChunks;
+    private JobHandle _activeJobsHandle;
 
     void Start()
     {
+        EnsurePermutationTable();
+
         if (viewer == null)
         {
             GameObject playerObj = GameObject.FindWithTag("Player");
@@ -70,10 +77,33 @@ public class Planet : MonoBehaviour
         }
     }
 
+    public void EnsurePermutationTable()
+    {
+        if (!PermutationTable.IsCreated)
+        {
+            PermutationTable = new NativeArray<int>(512, Allocator.Persistent);
+            SimplexNoise.FillPermutationTable(PermutationTable);
+        }
+    }
+
+    public void RegisterJob(JobHandle handle)
+    {
+        _activeJobsHandle = JobHandle.CombineDependencies(_activeJobsHandle, handle);
+    }
+
     public void SpawnPlayerOnRandomSurface()
     {
+        // On s'assure que les 6 faces racines ont leur collider prêt avant le spawn initial
+        if (rootChunks != null)
+        {
+            foreach (TerrainChunk chunk in rootChunks)
+            {
+                if (chunk != null) chunk.CompleteImmediately();
+            }
+        }
+
         Vector3 randomDir = Random.onUnitSphere;
-        float elevation = noiseFilter != null ? noiseFilter.Evaluate(randomDir * radius) : 0f;
+        float elevation = noiseFilter != null ? noiseFilter.Evaluate(randomDir) : 0f;
         Vector3 spawnPosition = transform.position + randomDir * (radius + elevation + 10f);
 
         Rigidbody rb = viewer.GetComponent<Rigidbody>();
@@ -96,6 +126,9 @@ public class Planet : MonoBehaviour
 
     public void GeneratePlanet()
     {
+        EnsurePermutationTable();
+        DisposeAllChunks();
+
         foreach (Transform child in transform)
         {
             if (child != null)
@@ -108,10 +141,10 @@ public class Planet : MonoBehaviour
         if (noiseFilter == null)
         {
             noiseFilter = new NoiseFilter();
-            noiseFilter.strength = noiseStrength;
-            noiseFilter.baseRoughness = baseRoughness;
-            noiseFilter.numLayers = octaves;
         }
+        noiseFilter.strength = noiseStrength;
+        noiseFilter.baseRoughness = baseRoughness;
+        noiseFilter.numLayers = octaves;
 
         rootChunks = new TerrainChunk[6];
         Vector3[] directions = { Vector3.up, Vector3.down, Vector3.left, Vector3.right, Vector3.forward, Vector3.back };
@@ -119,6 +152,35 @@ public class Planet : MonoBehaviour
         for (int i = 0; i < 6; i++)
         {
             rootChunks[i] = new TerrainChunk(0, Vector2.zero, 1f, directions[i], this, transform);
+        }
+    }
+
+    private void DisposeAllChunks()
+    {
+        if (rootChunks == null) return;
+
+        for (int i = 0; i < rootChunks.Length; i++)
+        {
+            if (rootChunks[i] != null)
+            {
+                rootChunks[i].DisposeChunk();
+                rootChunks[i] = null;
+            }
+        }
+    }
+
+    private void OnDestroy()
+    {
+        DisposeAllChunks();
+
+        if (!_activeJobsHandle.IsCompleted)
+        {
+            _activeJobsHandle.Complete();
+        }
+
+        if (PermutationTable.IsCreated)
+        {
+            PermutationTable.Dispose();
         }
     }
 }
